@@ -1,6 +1,6 @@
 /**
  * VideoToText App
- * Converts video/audio to text using whisper.rn
+ * Converts video/audio to text using react-native-sherpa-onnx-stt
  *
  * @format
  */
@@ -23,15 +23,12 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import { pick, types, errorCodes, isErrorWithCode } from '@react-native-documents/picker';
-import { initWhisper } from 'whisper.rn';
+import type { ModelType } from 'react-native-sherpa-onnx-stt';
 import RNFS from 'react-native-fs';
 import VideoToAudioModule from './VideoToAudioModule';
 import Sound from 'react-native-sound';
-import TranscriptionService, {
-  type TranscriptionProvider,
-} from './TranscriptionService';
-
-type WhisperContext = Awaited<ReturnType<typeof initWhisper>>;
+import TranscriptionService from './TranscriptionService';
+import Clipboard from '@react-native-clipboard/clipboard';
 
 function App() {
   const isDarkMode = useColorScheme() === 'dark';
@@ -44,11 +41,16 @@ function App() {
   );
 }
 
+interface SherpaOnnxModel {
+  name: string;
+  displayName: string;
+  modelType: ModelType;
+  path: string;
+  description: string;
+}
+
 function AppContent() {
   const safeAreaInsets = useSafeAreaInsets();
-  const [whisperContext, setWhisperContext] = useState<WhisperContext | null>(
-    null,
-  );
   const [isLoading, setIsLoading] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
   const [isConvertingVideo, setIsConvertingVideo] = useState(false);
@@ -60,41 +62,92 @@ function AppContent() {
   const [currentAudioPath, setCurrentAudioPath] = useState<string | null>(null);
   const [sound, setSound] = useState<Sound | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [transcriptionProvider, setTranscriptionProvider] =
-    useState<TranscriptionProvider>('whisper');
-  const [selectedWhisperModel, setSelectedWhisperModel] = useState<string>('ggml-tiny.en.bin');
+  const [selectedModel, setSelectedModel] = useState<string>('sherpa-onnx-whisper-tiny-en');
+  const [useTestAudio, setUseTestAudio] = useState(false);
 
-  // Available Whisper models in assets/models
-  const availableWhisperModels = [
-    { name: 'ggml-tiny.en.bin', displayName: 'Tiny (English)', size: '74MB' },
-    { name: 'ggml-small.en.bin', displayName: 'Small (English)', size: '465MB' },
-    { name: 'ggml-tiny.bin', displayName: 'Tiny (Multilingual)', size: '74MB' },
+  // Available test audio files
+  const testAudioFiles = [
+    { name: '0-en.wav', displayName: 'Test Audio 0 (English)', path: 'test_wavs/0-en.wav' },
+    { name: '0-zh.wav', displayName: 'Test Audio 0 (Chinese)', path: 'test_wavs/0-zh.wav' },
+    { name: '1-en.wav', displayName: 'Test Audio 1 (English)', path: 'test_wavs/1-en.wav' },
+    { name: '1-zh.wav', displayName: 'Test Audio 1 (Chinese)', path: 'test_wavs/1-zh.wav' },
+    { name: '2-zh-en.wav', displayName: 'Test Audio 2 (Chinese/English)', path: 'test_wavs/2-zh-en.wav' },
+    { name: '3-sichuan.wav', displayName: 'Test Audio 3 (Sichuan)', path: 'test_wavs/3-sichuan.wav' },
+    { name: '4-tianjin.wav', displayName: 'Test Audio 4 (Tianjin)', path: 'test_wavs/4-tianjin.wav' },
+    { name: '5-henan.wav', displayName: 'Test Audio 5 (Henan)', path: 'test_wavs/5-henan.wav' },
+    { name: '8k-en.wav', displayName: 'Test Audio 8k (English)', path: 'test_wavs/8k-en.wav' },
+    { name: '8k-zh.wav', displayName: 'Test Audio 8k (Chinese)', path: 'test_wavs/8k-zh.wav' },
+    { name: 'ja.wav', displayName: 'Test Audio (Japanese)', path: 'test_wavs/ja.wav' },
+    { name: 'ko.wav', displayName: 'Test Audio (Korean)', path: 'test_wavs/ko.wav' },
+    { name: 'yue.wav', displayName: 'Test Audio (Cantonese)', path: 'test_wavs/yue.wav' },
   ];
 
-  // Map model filename to require() asset
-  const getModelAsset = (modelFileName: string): number => {
-    switch (modelFileName) {
-      case 'ggml-tiny.en.bin':
-        return require('./assets/models/ggml-tiny.en.bin');
-      case 'ggml-small.en.bin':
-        return require('./assets/models/ggml-small.en.bin');
-      case 'ggml-tiny.bin':
-        return require('./assets/models/ggml-tiny.bin');
-      default:
-        throw new Error(`Model ${modelFileName} not found in assets/models`);
-    }
-  };
+  const [selectedTestAudio, setSelectedTestAudio] = useState<typeof testAudioFiles[0] | null>(null);
 
-  // Initialize Whisper on mount
+  // Available Sherpa-ONNX models in assets/models/onnx
+  const availableModels: SherpaOnnxModel[] = [
+    {
+      name: 'sherpa-onnx-whisper-tiny-en',
+      displayName: 'Whisper Tiny (English)',
+      modelType: 'whisper',
+      path: 'models/onnx/sherpa-onnx-whisper-tiny-en',
+      description: 'Whisper model, English only',
+    },
+    {
+      name: 'sherpa-onnx-zipformer-small-en',
+      displayName: 'Zipformer Small (English)',
+      modelType: 'transducer',
+      path: 'models/onnx/sherpa-onnx-zipformer-small-en',
+      description: 'Zipformer/Transducer model, English',
+    },
+    {
+      name: 'sherpa-onnx-paraformer-zh-small',
+      displayName: 'Paraformer (Chinese)',
+      modelType: 'paraformer',
+      path: 'models/onnx/sherpa-onnx-paraformer-zh-small',
+      description: 'Paraformer model, Chinese',
+    },
+    {
+      name: 'sherpa-onnx-nemo-parakeet-tdt-ctc-en',
+      displayName: 'NeMo CTC (English)',
+      modelType: 'nemo_ctc',
+      path: 'models/onnx/sherpa-onnx-nemo-parakeet-tdt-ctc-en',
+      description: 'NeMo CTC model, English',
+    },
+    {
+      name: 'sherpa-onnx-wenetspeech-ctc-zh-en-cantonese',
+      displayName: 'WeNet CTC (Multilingual)',
+      modelType: 'wenet_ctc',
+      path: 'models/onnx/sherpa-onnx-wenetspeech-ctc-zh-en-cantonese',
+      description: 'WeNet CTC model, Chinese/English/Cantonese',
+    },
+    {
+      name: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8',
+      displayName: 'SenseVoice (Multilingual)',
+      modelType: 'sense_voice',
+      path: 'models/onnx/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8',
+      description: 'SenseVoice model, Chinese/English/Japanese/Korean/Cantonese',
+    },
+    {
+      name: 'sherpa-onnx-funasr-nano-int8',
+      displayName: 'FunASR Nano (Multilingual)',
+      modelType: 'funasr_nano',
+      path: 'models/onnx/sherpa-onnx-funasr-nano-int8',
+      description: 'FunASR Nano model, multilingual',
+    },
+  ];
+
+  // Initialize Sherpa-ONNX on mount
   useEffect(() => {
-    initializeWhisper();
+    initializeSherpaOnnx();
     
-    // Cleanup sound on unmount
+    // Cleanup sound and transcription service on unmount
     return () => {
       if (sound) {
         sound.stop();
         sound.release();
       }
+      TranscriptionService.cleanup();
     };
   }, []);
 
@@ -150,186 +203,85 @@ function AppContent() {
     }
   };
 
-  const loadWhisperModelWithCaching = async (modelFileName: string) => {
+  const copyTranscriptionToClipboard = async () => {
+    if (!transcriptionResult) {
+      return;
+    }
+
     try {
-      setIsInitializing(true);
-      
-      // Create cache path based on model filename (each model cached separately)
-      const cachedModelPath = `${RNFS.DocumentDirectoryPath}/${modelFileName}`;
-      const modelExists = await RNFS.exists(cachedModelPath);
-      
-      let modelPath: string | number;
-      
-      if (modelExists) {
-        // Use cached model (faster on subsequent app starts)
-        console.log('Using cached model from:', cachedModelPath);
-        modelPath = cachedModelPath;
-      } else {
-        // First time: Copy model from assets to cache
-        console.log(`Copying model ${modelFileName} to cache (first time only, this may take a moment)...`);
-        
-        // Get model asset using mapping function
-        let modelAsset: number;
-        try {
-          modelAsset = getModelAsset(modelFileName);
-        } catch (requireError) {
-          throw new Error(`Model ${modelFileName} not found in assets/models`);
-        }
-        
-        if (Platform.OS === 'android') {
-          // For Android: Copy from assets folder
-          try {
-            await RNFS.copyFileAssets(`models/${modelFileName}`, cachedModelPath);
-            console.log('Model cached successfully');
-            modelPath = cachedModelPath;
-          } catch (copyError) {
-            console.log('Could not copy from assets, using asset directly:', copyError);
-            // Fallback to asset
-            modelPath = modelAsset;
-          }
-        } else {
-          // For iOS: Assets are bundled, we'll use the asset directly
-          // and try to cache it for next time by reading and writing
-          modelPath = modelAsset;
-          
-          // TODO: Try to cache in background (non-blocking)
-          // Note: This is a simplified approach - the asset path might need conversion
-          // For now, we'll use the asset directly each time on iOS
-          // In production, you might want to implement proper asset copying
-        }
-      }
-      
-      await loadWhisperModel(modelPath);
-      // Initialize transcription service with Whisper context
-      if (whisperContext) {
-        TranscriptionService.setWhisperContext(whisperContext);
-        await TranscriptionService.initialize('whisper', whisperContext);
-      }
+      await Clipboard.setString(transcriptionResult);
+      Alert.alert('Success', 'Transcription copied to clipboard!');
     } catch (error) {
-      console.error('Error loading Whisper model:', error);
-      throw error;
-    } finally {
-      setIsInitializing(false);
+      console.error('Error copying to clipboard:', error);
+      Alert.alert('Error', 'Failed to copy transcription to clipboard');
     }
   };
 
-  const initializeWhisper = async () => {
+  const initializeSherpaOnnx = async () => {
     try {
-      await loadWhisperModelWithCaching(selectedWhisperModel);
+      setIsInitializing(true);
+      const model = availableModels.find(m => m.name === selectedModel);
+      if (!model) {
+        throw new Error(`Model ${selectedModel} not found`);
+      }
+
+      await TranscriptionService.initialize(
+        'sherpa-onnx',
+        model.path,
+        model.modelType,
+      );
+      
+      setModelPath(model.displayName);
+      console.log('Sherpa-ONNX model loaded successfully:', model.displayName);
     } catch (error) {
-      console.error('Error initializing Whisper:', error);
-      // Fallback: Ask user to select model file
+      console.error('Error initializing Sherpa-ONNX:', error);
       Alert.alert(
-        'Whisper Model Not Found',
-        'The selected model could not be loaded. Please select a different model.',
+        'Model Loading Error',
+        `The selected model could not be loaded: ${error instanceof Error ? error.message : 'Unknown error'}\n\nPlease try selecting a different model.`,
         [
           {
-            text: 'Select Model',
-            onPress: selectModelFile,
-          },
-          {
-            text: 'Later',
+            text: 'OK',
             style: 'cancel',
           },
         ],
       );
-    }
-  };
-
-  const handleWhisperModelChange = async (modelFileName: string) => {
-    if (modelFileName === selectedWhisperModel) {
-      return; // Already selected
-    }
-
-    try {
-      setSelectedWhisperModel(modelFileName);
-      await loadWhisperModelWithCaching(modelFileName);
-      Alert.alert('Success', `Model ${modelFileName} loaded successfully!`);
-    } catch (error) {
-      console.error('Error changing Whisper model:', error);
-      Alert.alert(
-        'Error',
-        `Error loading model: ${error instanceof Error ? error.message : 'Unknown error'}`,
-      );
-    }
-  };
-
-  const selectModelFile = async () => {
-    try {
-      const result = await pick({
-        type: [types.allFiles],
-      });
-
-      if (result && result.length > 0) {
-        const file = result[0];
-        const filePath = file.uri;
-
-        // Check if it's a .bin file
-        if (!filePath.toLowerCase().endsWith('.bin')) {
-          Alert.alert(
-            'Invalid File',
-            'Please select a .bin file (Whisper Model)',
-          );
-          return;
-        }
-
-        await loadWhisperModel(filePath);
-        // Re-initialize transcription service with new context
-        if (whisperContext) {
-          TranscriptionService.setWhisperContext(whisperContext);
-          await TranscriptionService.initialize('whisper', whisperContext);
-        }
-      }
-    } catch (error) {
-      if (isErrorWithCode(error) && error.code === errorCodes.OPERATION_CANCELED) {
-        // User cancelled
-        return;
-      }
-      console.error('Error selecting model file:', error);
-      Alert.alert('Error', 'Error selecting model file');
-    }
-  };
-
-  const loadWhisperModel = async (filePath: string | number) => {
-    try {
-      setIsInitializing(true);
-      const context = await initWhisper({
-        filePath: filePath,
-      });
-      setWhisperContext(context);
-      const pathString = typeof filePath === 'string' ? filePath : 'Bundled Model';
-      setModelPath(pathString);
-      console.log('Whisper Model loaded successfully:', pathString);
-      // Update transcription service with new context
-      TranscriptionService.setWhisperContext(context);
-    } catch (error) {
-      console.error('Error loading Whisper model:', error);
-      throw error; // Re-throw to let caller handle it
     } finally {
       setIsInitializing(false);
     }
   };
 
+  const handleModelChange = async (modelName: string) => {
+    if (modelName === selectedModel) {
+      return; // Already selected
+    }
 
-  const handleProviderChange = async (provider: TranscriptionProvider) => {
     try {
-      if (provider === 'whisper') {
-        // Initialize Whisper if not already initialized or if model changed
-        if (!whisperContext) {
-          await loadWhisperModelWithCaching(selectedWhisperModel);
-        } else {
-          // Use existing context if available
-          TranscriptionService.setWhisperContext(whisperContext);
-          await TranscriptionService.initialize('whisper', whisperContext);
-        }
+      setIsInitializing(true);
+      setSelectedModel(modelName);
+      
+      const model = availableModels.find(m => m.name === modelName);
+      if (!model) {
+        throw new Error(`Model ${modelName} not found`);
       }
-      setTranscriptionProvider(provider);
+
+      await TranscriptionService.initialize(
+        'sherpa-onnx',
+        model.path,
+        model.modelType,
+      );
+      
+      setModelPath(model.displayName);
+      Alert.alert('Success', `Model ${model.displayName} loaded successfully!`);
     } catch (error) {
-      console.error('Error changing provider:', error);
-      Alert.alert('Error', 'Error switching provider');
+      console.error('Error changing model:', error);
+      Alert.alert(
+        'Error',
+        `Error loading model: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
+    } finally {
+      setIsInitializing(false);
     }
   };
-
   const handleVideoToAudio = async () => {
     try {
       setIsConvertingVideo(true);
@@ -383,36 +335,151 @@ function AppContent() {
     }
   };
 
-  const handleAudioToText = async () => {
-    // Check if provider supports file transcription
-    if (!TranscriptionService.supportsFileTranscription(transcriptionProvider)) {
+  const loadTestAudioFile = async (testAudioPath: string): Promise<string> => {
+    // Copy test audio file from assets to a local path
+    const fileName = testAudioPath.split('/').pop() || `test_audio_${Date.now()}.wav`;
+    const localPath = `${RNFS.DocumentDirectoryPath}/${fileName}`;
+
+    try {
+      // Check if file already exists
+      const exists = await RNFS.exists(localPath);
+      if (exists) {
+        console.log('Test audio file already exists at:', localPath);
+        return localPath;
+      }
+
+      // Copy from assets
+      if (Platform.OS === 'android') {
+        // On Android, copy from assets folder
+        // The path should be relative to android/app/src/main/assets/
+        // For test_wavs/0-en.wav, the asset path should be "test_wavs/0-en.wav"
+        try {
+          await RNFS.copyFileAssets(testAudioPath, localPath);
+          console.log('Test audio file copied from assets to:', localPath);
+        } catch (androidError: any) {
+          console.error('Error copying from Android assets:', androidError);
+          const errorMessage = androidError?.message || String(androidError);
+          
+          // Check if it's a file not found error
+          if (errorMessage.includes('null') || errorMessage.includes('not found') || errorMessage.includes('ENOENT')) {
+            throw new Error(
+              `Test audio file not found in assets: ${testAudioPath}.\n\n` +
+              `Please make sure:\n` +
+              `1. The file exists in assets/test_wavs/\n` +
+              `2. Run 'npx react-native-asset' to copy assets to native projects\n` +
+              `3. Rebuild the app after copying assets`
+            );
+          }
+          
+          throw new Error(`Failed to copy test audio file: ${errorMessage}`);
+        }
+      } else {
+        // On iOS, assets are in the main bundle
+        try {
+          await RNFS.copyFileAssets(testAudioPath, localPath);
+          console.log('Test audio file copied from iOS assets to:', localPath);
+        } catch (iosError: any) {
+          console.error('Error copying from iOS assets:', iosError);
+          const errorMessage = iosError?.message || String(iosError);
+          throw new Error(`iOS asset loading failed: ${errorMessage}. Please use file picker for iOS.`);
+        }
+      }
+
+      // Verify the file was copied
+      const fileExists = await RNFS.exists(localPath);
+      if (!fileExists) {
+        throw new Error(`File was not copied successfully. Expected at: ${localPath}`);
+      }
+
+      // Verify file size > 0
+      try {
+        const fileInfo = await RNFS.stat(localPath);
+        if (fileInfo.size === 0) {
+          throw new Error('Copied file is empty');
+        }
+        console.log('Test audio file verified. Size:', fileInfo.size, 'bytes');
+      } catch (statError) {
+        console.warn('Could not verify file size:', statError);
+      }
+
+      console.log('Test audio file successfully loaded at:', localPath);
+      return localPath;
+    } catch (error: any) {
+      console.error('Error loading test audio file:', error);
+      const errorMessage = error?.message || 'Unknown error';
+      throw new Error(`Failed to load test audio file: ${errorMessage}`);
+    }
+  };
+
+  const handleTestAudioToText = async () => {
+    if (!selectedTestAudio) {
       Alert.alert(
-        'Not Supported',
-        'This provider does not support file transcription. Please switch to Whisper.',
-        [
-          {
-            text: 'Switch to Whisper',
-            onPress: () => handleProviderChange('whisper'),
-          },
-          {
-            text: 'Cancel',
-            style: 'cancel',
-          },
-        ],
+        'No Audio Selected',
+        'Please select a test audio file first.',
+        [{ text: 'OK', style: 'cancel' }],
       );
       return;
     }
 
-    if (!whisperContext) {
+    if (!TranscriptionService.isServiceInitialized()) {
       Alert.alert(
         'Model Not Loaded',
-        'Please load a Whisper model first.',
-        [
-          {
-            text: 'Select Model',
-            onPress: selectModelFile,
-          },
-        ],
+        'Please wait for the model to load first.',
+        [{ text: 'OK', style: 'cancel' }],
+      );
+      return;
+    }
+
+    try {
+      setIsLoading(true);
+      setTranscriptionResult('');
+
+      // Load test audio file from assets
+      const audioFilePath = await loadTestAudioFile(selectedTestAudio.path);
+      
+      // Store audio path for playback
+      setCurrentAudioPath(audioFilePath);
+      setExtractedAudioPath(audioFilePath);
+
+      // Transcribe using TranscriptionService
+      console.log('Starting transcription for test audio:', audioFilePath);
+      const transcriptionResult = await TranscriptionService.transcribeFile(
+        audioFilePath,
+        { language: 'en' },
+      );
+
+      const resultText = transcriptionResult.text || '';
+      console.log('Transcription completed. Result:', resultText);
+      
+      // Check if result is empty
+      if (!resultText || resultText.trim() === '') {
+        Alert.alert(
+          'Notice',
+          'No transcription was generated.\n\nPossible causes:\n• Audio format not optimal (should be WAV, 16kHz, Mono)\n• File contains no speech or only music/noise\n• File is corrupted\n\nPlease try a different audio file with clear speech.',
+          [{ text: 'OK' }],
+        );
+      }
+      
+      setTranscriptionResult(
+        resultText || 'No transcription received',
+      );
+    } catch (error) {
+      console.error('Error transcribing test audio:', error);
+      Alert.alert(
+        'Error',
+        `Error transcribing: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleAudioToText = async () => {
+    if (!TranscriptionService.isServiceInitialized()) {
+      Alert.alert(
+        'Model Not Loaded',
+        'Please wait for the model to load first.',
+        [{ text: 'OK', style: 'cancel' }],
       );
       return;
     }
@@ -461,11 +528,11 @@ function AppContent() {
         const resultText = transcriptionResult.text || '';
         console.log('Transcription completed. Result:', resultText);
         
-        // Check if result contains only special tokens
-        if (resultText.includes('[Music]') || resultText.includes('[SOUND]') || resultText.includes('[BLANK_AUDIO]')) {
+        // Check if result is empty
+        if (!resultText || resultText.trim() === '') {
           Alert.alert(
             'Notice',
-            'Whisper only detected special tokens ([SOUND], [BLANK_AUDIO], etc.).\n\nPossible causes:\n• Audio format not optimal (should be WAV, 16kHz, Mono)\n• File contains no speech or only music/noise\n• File is corrupted\n\nPlease try a different audio file with clear speech.',
+            'No transcription was generated.\n\nPossible causes:\n• Audio format not optimal (should be WAV, 16kHz, Mono)\n• File contains no speech or only music/noise\n• File is corrupted\n\nPlease try a different audio file with clear speech.',
             [{ text: 'OK' }],
           );
         }
@@ -490,16 +557,11 @@ function AppContent() {
   };
 
   const handleVideoToText = async () => {
-    if (!whisperContext) {
+    if (!TranscriptionService.isServiceInitialized()) {
       Alert.alert(
         'Model Not Loaded',
-        'Please load a Whisper model first.',
-        [
-          {
-            text: 'Select Model',
-            onPress: selectModelFile,
-          },
-        ],
+        'Please wait for the model to load first.',
+        [{ text: 'OK', style: 'cancel' }],
       );
       return;
     }
@@ -548,11 +610,11 @@ function AppContent() {
         const resultText = transcriptionResult.text || '';
         console.log('Transcription completed. Result:', resultText);
         
-        // Check if result contains only special tokens
-        if (resultText.includes('[Music]') || resultText.includes('[SOUND]') || resultText.includes('[BLANK_AUDIO]')) {
+        // Check if result is empty
+        if (!resultText || resultText.trim() === '') {
           Alert.alert(
             'Notice',
-            'Whisper only detected special tokens ([SOUND], [BLANK_AUDIO], etc.).\n\nPossible causes:\n• Audio format not optimal (should be WAV, 16kHz, Mono)\n• File contains no speech or only music/noise\n• File is corrupted\n\nPlease try a video with clear speech.',
+            'No transcription was generated.\n\nPossible causes:\n• Audio format not optimal (should be WAV, 16kHz, Mono)\n• File contains no speech or only music/noise\n• File is corrupted\n\nPlease try a video with clear speech.',
             [{ text: 'OK' }],
           );
         }
@@ -611,151 +673,223 @@ function AppContent() {
         {isInitializing && (
           <View style={styles.statusContainer}>
             <ActivityIndicator size="large" color="#007AFF" />
-            <Text style={styles.statusText}>Loading Whisper Model...</Text>
+            <Text style={styles.statusText}>Loading Sherpa-ONNX Model...</Text>
             <Text style={styles.statusSubtext}>
-              First time: Model will be cached (~75 MB)
-            </Text>
-            <Text style={styles.statusSubtext}>
-              Subsequent starts are faster
+              Please wait while the model initializes
             </Text>
           </View>
         )}
 
-        {modelPath && whisperContext && (
+        {modelPath && TranscriptionService.isServiceInitialized() && (
           <View style={styles.statusContainer}>
             <Text style={styles.successText}>✓ Model loaded</Text>
             <Text style={styles.modelInfoText}>
-              {selectedWhisperModel}
+              {modelPath}
             </Text>
           </View>
         )}
 
-        {/* Whisper Model Selection */}
-        {transcriptionProvider === 'whisper' && (
-          <View style={styles.modelSelectionContainer}>
-            <Text style={styles.modelSelectionTitle}>Whisper Model:</Text>
-            {availableWhisperModels.map((model) => (
-              <TouchableOpacity
-                key={model.name}
-                style={[
-                  styles.modelOption,
-                  selectedWhisperModel === model.name && styles.modelOptionActive,
-                ]}
-                onPress={() => handleWhisperModelChange(model.name)}
-                disabled={isInitializing}
-              >
-                <View style={styles.modelOptionContent}>
-                  <Text
-                    style={[
-                      styles.modelOptionText,
-                      selectedWhisperModel === model.name &&
-                        styles.modelOptionTextActive,
-                    ]}
-                  >
-                    {model.displayName}
-                  </Text>
-                  <Text style={styles.modelOptionSize}>{model.size}</Text>
-                </View>
-                {selectedWhisperModel === model.name && (
-                  <Text style={styles.modelOptionCheck}>✓</Text>
-                )}
-              </TouchableOpacity>
-            ))}
-          </View>
-        )}
+        {/* Sherpa-ONNX Model Selection */}
+        <View style={styles.modelSelectionContainer}>
+          <Text style={styles.modelSelectionTitle}>Sherpa-ONNX Model:</Text>
+          {availableModels.map((model) => (
+            <TouchableOpacity
+              key={model.name}
+              style={[
+                styles.modelOption,
+                selectedModel === model.name && styles.modelOptionActive,
+              ]}
+              onPress={() => handleModelChange(model.name)}
+              disabled={isInitializing}
+            >
+              <View style={styles.modelOptionContent}>
+                <Text
+                  style={[
+                    styles.modelOptionText,
+                    selectedModel === model.name &&
+                      styles.modelOptionTextActive,
+                  ]}
+                >
+                  {model.displayName}
+                </Text>
+                <Text style={styles.modelOptionSize}>{model.description}</Text>
+              </View>
+              {selectedModel === model.name && (
+                <Text style={styles.modelOptionCheck}>✓</Text>
+              )}
+            </TouchableOpacity>
+          ))}
+        </View>
 
-        {/* Provider Selection */}
-        <View style={styles.providerContainer}>
-          <Text style={styles.providerTitle}>Transcription Provider:</Text>
-          <View style={styles.providerButtons}>
+        {/* Audio Source Selection */}
+        <View style={styles.sourceSelectionContainer}>
+          <Text style={styles.sourceSelectionTitle}>Audio Source:</Text>
+          <View style={styles.sourceButtons}>
             <TouchableOpacity
               style={[
-                styles.providerButton,
-                transcriptionProvider === 'whisper' && styles.providerButtonActive,
+                styles.sourceButton,
+                !useTestAudio && styles.sourceButtonActive,
               ]}
-              onPress={() => handleProviderChange('whisper')}
+              onPress={() => setUseTestAudio(false)}
             >
               <Text
                 style={[
-                  styles.providerButtonText,
-                  transcriptionProvider === 'whisper' &&
-                    styles.providerButtonTextActive,
+                  styles.sourceButtonText,
+                  !useTestAudio && styles.sourceButtonTextActive,
                 ]}
               >
-                Whisper
+                File Picker
               </Text>
-              <Text style={styles.providerButtonSubtext}>
-                Offline, Files
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.sourceButton,
+                useTestAudio && styles.sourceButtonActive,
+              ]}
+              onPress={() => setUseTestAudio(true)}
+            >
+              <Text
+                style={[
+                  styles.sourceButtonText,
+                  useTestAudio && styles.sourceButtonTextActive,
+                ]}
+              >
+                Test Audio
               </Text>
             </TouchableOpacity>
           </View>
         </View>
 
+        {/* Test Audio Files List */}
+        {useTestAudio && (
+          <View style={styles.testAudioContainer}>
+            <Text style={styles.testAudioTitle}>Select Test Audio:</Text>
+            <ScrollView style={styles.testAudioScrollView} nestedScrollEnabled>
+              {testAudioFiles.map((testAudio) => (
+                <TouchableOpacity
+                  key={testAudio.name}
+                  style={[
+                    styles.testAudioItem,
+                    selectedTestAudio?.name === testAudio.name && styles.testAudioItemActive,
+                    isLoading && styles.testAudioItemDisabled,
+                  ]}
+                  onPress={() => setSelectedTestAudio(testAudio)}
+                  disabled={isLoading}
+                >
+                  <View style={styles.testAudioItemContent}>
+                    <Text
+                      style={[
+                        styles.testAudioItemText,
+                        selectedTestAudio?.name === testAudio.name && styles.testAudioItemTextActive,
+                      ]}
+                    >
+                      {testAudio.displayName}
+                    </Text>
+                    <Text style={styles.testAudioItemSubtext}>
+                      {testAudio.name}
+                    </Text>
+                  </View>
+                  {selectedTestAudio?.name === testAudio.name && (
+                    <Text style={styles.testAudioItemCheck}>✓</Text>
+                  )}
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        )}
+
         <View style={styles.buttonContainer}>
-          <TouchableOpacity
-            style={[
-              styles.button,
-              styles.buttonPrimary,
-              isConvertingVideo && styles.buttonDisabled,
-            ]}
-            onPress={handleVideoToAudio}
-            disabled={isConvertingVideo}
-          >
-            {isConvertingVideo ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
-              <>
-                <Text style={styles.buttonText}>1. Video to Audio</Text>
-                <Text style={styles.buttonSubtext}>Select video file</Text>
-              </>
-            )}
-          </TouchableOpacity>
+          {!useTestAudio ? (
+            <>
+              <TouchableOpacity
+                style={[
+                  styles.button,
+                  styles.buttonPrimary,
+                  isConvertingVideo && styles.buttonDisabled,
+                ]}
+                onPress={handleVideoToAudio}
+                disabled={isConvertingVideo}
+              >
+                {isConvertingVideo ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Text style={styles.buttonText}>1. Video to Audio</Text>
+                    <Text style={styles.buttonSubtext}>Select video file</Text>
+                  </>
+                )}
+              </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[
-              styles.button,
-              styles.buttonPrimary,
-              (!whisperContext || isLoading) && styles.buttonDisabled,
-            ]}
-            onPress={handleAudioToText}
-            disabled={!whisperContext || isLoading}
-          >
-            {isLoading ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
-              <>
-                <Text style={styles.buttonText}>2. Audio to Text</Text>
-                <Text style={styles.buttonSubtext}>
-                  {whisperContext
-                    ? 'Select audio file'
-                    : 'Load model first'}
-                </Text>
-              </>
-            )}
-          </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.button,
+                  styles.buttonPrimary,
+                  (!TranscriptionService.isServiceInitialized() || isLoading) && styles.buttonDisabled,
+                ]}
+                onPress={handleAudioToText}
+                disabled={!TranscriptionService.isServiceInitialized() || isLoading}
+              >
+                {isLoading ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Text style={styles.buttonText}>2. Audio to Text</Text>
+                    <Text style={styles.buttonSubtext}>
+                      {TranscriptionService.isServiceInitialized()
+                        ? 'Select audio file'
+                        : 'Load model first'}
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[
-              styles.button,
-              styles.buttonPrimary,
-              (!whisperContext || isProcessingVideoToText) && styles.buttonDisabled,
-            ]}
-            onPress={handleVideoToText}
-            disabled={!whisperContext || isProcessingVideoToText}
-          >
-            {isProcessingVideoToText ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
-              <>
-                <Text style={styles.buttonText}>3. Video to Text</Text>
-                <Text style={styles.buttonSubtext}>
-                  {whisperContext
-                    ? 'Select video file'
-                    : 'Load model first'}
-                </Text>
-              </>
-            )}
-          </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.button,
+                  styles.buttonPrimary,
+                  (!TranscriptionService.isServiceInitialized() || isProcessingVideoToText) && styles.buttonDisabled,
+                ]}
+                onPress={handleVideoToText}
+                disabled={!TranscriptionService.isServiceInitialized() || isProcessingVideoToText}
+              >
+                {isProcessingVideoToText ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Text style={styles.buttonText}>3. Video to Text</Text>
+                    <Text style={styles.buttonSubtext}>
+                      {TranscriptionService.isServiceInitialized()
+                        ? 'Select video file'
+                        : 'Load model first'}
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            </>
+          ) : (
+            <TouchableOpacity
+              style={[
+                styles.button,
+                styles.buttonPrimary,
+                (!TranscriptionService.isServiceInitialized() || !selectedTestAudio || isLoading) && styles.buttonDisabled,
+              ]}
+              onPress={handleTestAudioToText}
+              disabled={!TranscriptionService.isServiceInitialized() || !selectedTestAudio || isLoading}
+            >
+              {isLoading ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <>
+                  <Text style={styles.buttonText}>Transcribe Test Audio</Text>
+                  <Text style={styles.buttonSubtext}>
+                    {selectedTestAudio
+                      ? `Transcribe: ${selectedTestAudio.displayName}`
+                      : 'Select a test audio file first'}
+                  </Text>
+                </>
+              )}
+            </TouchableOpacity>
+          )}
         </View>
 
         {processingStatus ? (
@@ -786,23 +920,21 @@ function AppContent() {
 
         {transcriptionResult ? (
           <View style={styles.resultContainer}>
-            <Text style={styles.resultTitle}>Transcription:</Text>
+            <View style={styles.resultHeader}>
+              <Text style={styles.resultTitle}>Transcription:</Text>
+              <TouchableOpacity
+                style={styles.copyButton}
+                onPress={copyTranscriptionToClipboard}
+              >
+                <Text style={styles.copyButtonText}>📋 Copy</Text>
+              </TouchableOpacity>
+            </View>
             <ScrollView style={styles.resultScrollView}>
               <Text style={styles.resultText}>{transcriptionResult}</Text>
             </ScrollView>
           </View>
         ) : null}
 
-        {!whisperContext && (
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSecondary]}
-            onPress={selectModelFile}
-          >
-            <Text style={[styles.buttonText, styles.buttonTextSecondary]}>
-              Load Whisper Model
-            </Text>
-          </TouchableOpacity>
-        )}
       </ScrollView>
     </View>
   );
@@ -919,11 +1051,29 @@ const styles = StyleSheet.create({
     elevation: 3,
     maxHeight: 400,
   },
+  resultHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
   resultTitle: {
     fontSize: 16,
     fontWeight: '600',
     color: '#1A1A1A',
-    marginBottom: 12,
+    flex: 1,
+  },
+  copyButton: {
+    backgroundColor: '#007AFF',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    marginLeft: 12,
+  },
+  copyButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#FFFFFF',
   },
   resultScrollView: {
     maxHeight: 350,
@@ -944,57 +1094,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     color: '#FFFFFF',
-  },
-  providerContainer: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 20,
-    shadowColor: '#000',
-    shadowOffset: {
-      width: 0,
-      height: 2,
-    },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 3,
-  },
-  providerTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#1A1A1A',
-    marginBottom: 12,
-  },
-  providerButtons: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
-  },
-  providerButton: {
-    flex: 1,
-    backgroundColor: '#F5F5F5',
-    borderRadius: 8,
-    padding: 12,
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: 'transparent',
-  },
-  providerButtonActive: {
-    backgroundColor: '#E3F2FD',
-    borderColor: '#007AFF',
-  },
-  providerButtonText: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#666666',
-    marginBottom: 4,
-  },
-  providerButtonTextActive: {
-    color: '#007AFF',
-  },
-  providerButtonSubtext: {
-    fontSize: 12,
-    color: '#999999',
   },
   loadModelButton: {
     marginTop: 12,
@@ -1072,6 +1171,115 @@ const styles = StyleSheet.create({
     color: '#999999',
   },
   modelOptionCheck: {
+    fontSize: 18,
+    color: '#007AFF',
+    fontWeight: 'bold',
+    marginLeft: 12,
+  },
+  sourceSelectionContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 20,
+    shadowColor: '#000',
+    shadowOffset: {
+      width: 0,
+      height: 2,
+    },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  sourceSelectionTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1A1A1A',
+    marginBottom: 12,
+  },
+  sourceButtons: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  sourceButton: {
+    flex: 1,
+    backgroundColor: '#F5F5F5',
+    borderRadius: 8,
+    padding: 12,
+    alignItems: 'center',
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  sourceButtonActive: {
+    backgroundColor: '#E3F2FD',
+    borderColor: '#007AFF',
+  },
+  sourceButtonText: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#666666',
+  },
+  sourceButtonTextActive: {
+    color: '#007AFF',
+  },
+  testAudioContainer: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 20,
+    shadowColor: '#000',
+    shadowOffset: {
+      width: 0,
+      height: 2,
+    },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+    maxHeight: 300,
+  },
+  testAudioTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1A1A1A',
+    marginBottom: 12,
+  },
+  testAudioScrollView: {
+    maxHeight: 250,
+  },
+  testAudioItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F5F5F5',
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 8,
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  testAudioItemActive: {
+    backgroundColor: '#E3F2FD',
+    borderColor: '#007AFF',
+  },
+  testAudioItemDisabled: {
+    opacity: 0.5,
+  },
+  testAudioItemContent: {
+    flex: 1,
+  },
+  testAudioItemText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#1A1A1A',
+    marginBottom: 4,
+  },
+  testAudioItemTextActive: {
+    color: '#007AFF',
+  },
+  testAudioItemSubtext: {
+    fontSize: 12,
+    color: '#666666',
+  },
+  testAudioItemCheck: {
     fontSize: 18,
     color: '#007AFF',
     fontWeight: 'bold',

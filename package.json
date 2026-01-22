@@ -10,14 +10,15 @@
     "test": "jest"
   },
   "dependencies": {
+    "@react-native-clipboard/clipboard": "^1.16.3",
     "@react-native-documents/picker": "^12.0.0",
     "@react-native/new-app-screen": "0.83.1",
     "react": "19.2.0",
     "react-native": "0.83.1",
     "react-native-fs": "^2.20.0",
     "react-native-safe-area-context": "^5.5.2",
-    "react-native-sound": "^0.13.0",
-    "whisper.rn": "^0.5.4"
+    "react-native-sherpa-onnx-stt": "^0.1.1",
+    "react-native-sound": "^0.13.0"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",
@@ -41,5 +42,6 @@
   },
   "engines": {
     "node": ">=20"
-  }
+  },
+  "packageManager": "yarn@3.6.1+sha512.de524adec81a6c3d7a26d936d439d2832e351cdfc5728f9d91f3fc85dd20b04391c038e9b4ecab11cae2b0dd9f0d55fd355af766bc5c1a7f8d25d96bb2a0b2ca"
 }

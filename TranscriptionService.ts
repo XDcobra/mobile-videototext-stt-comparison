@@ -1,12 +1,18 @@
 /**
  * Transcription Service Abstraction
- * Supports whisper.rn and can be extended with other providers
+ * Uses react-native-sherpa-onnx-stt for speech-to-text
  */
 
-import { initWhisper, type WhisperContext } from 'whisper.rn';
+import {
+  initializeSherpaOnnx,
+  transcribeFile,
+  unloadSherpaOnnx,
+  assetModelPath,
+  type ModelType,
+} from 'react-native-sherpa-onnx-stt';
 import RNFS from 'react-native-fs';
 
-export type TranscriptionProvider = 'whisper';
+export type TranscriptionProvider = 'sherpa-onnx';
 
 export interface TranscriptionOptions {
   language?: string;
@@ -17,65 +23,70 @@ export interface TranscriptionResult {
   provider: TranscriptionProvider;
 }
 
+interface ModelConfig {
+  path: string;
+  modelType: ModelType;
+  displayName: string;
+}
+
 class TranscriptionService {
-  private whisperContext: WhisperContext | null = null;
-  private provider: TranscriptionProvider = 'whisper';
-  private externalWhisperContext: WhisperContext | null = null;
+  private provider: TranscriptionProvider = 'sherpa-onnx';
+  private currentModelPath: string | null = null;
+  private isInitialized: boolean = false;
 
   /**
-   * Initialize the transcription service
-   * For Whisper, you can either pass a modelPath (creates new context) or an existing context
+   * Initialize the transcription service with a Sherpa-ONNX model
    */
   async initialize(
     provider: TranscriptionProvider,
-    modelPathOrContext?: string | number | WhisperContext,
+    modelPath?: string,
+    modelType?: ModelType,
   ): Promise<void> {
     this.provider = provider;
 
-    if (provider === 'whisper') {
-      if (!modelPathOrContext) {
-        throw new Error('Model path or context required for Whisper');
+    if (provider === 'sherpa-onnx') {
+      if (!modelPath) {
+        throw new Error('Model path required for Sherpa-ONNX');
       }
-      
-      // Check if it's an existing context
-      if (typeof modelPathOrContext === 'object' && 'transcribe' in modelPathOrContext) {
-        this.externalWhisperContext = modelPathOrContext as WhisperContext;
-        this.whisperContext = this.externalWhisperContext;
-      } else {
-        // Create new context from model path
-        this.whisperContext = await initWhisper({
-          filePath: modelPathOrContext as string | number,
-        });
+
+      // Unload previous model if initialized
+      if (this.isInitialized && this.currentModelPath !== modelPath) {
+        try {
+          await unloadSherpaOnnx();
+        } catch (error) {
+          console.warn('Error unloading previous model:', error);
+        }
       }
+
+      // Initialize with new model
+      await initializeSherpaOnnx({
+        modelPath: assetModelPath(modelPath),
+        preferInt8: true, // Prefer quantized models for better performance
+        modelType: modelType || 'auto', // Auto-detect model type if not specified
+      });
+
+      this.currentModelPath = modelPath;
+      this.isInitialized = true;
+      console.log('Sherpa-ONNX initialized with model:', modelPath);
     }
   }
 
   /**
-   * Set external Whisper context (when using existing context from App)
-   */
-  setWhisperContext(context: WhisperContext | null): void {
-    this.whisperContext = context;
-    this.externalWhisperContext = context;
-  }
-
-
-  /**
-   * Transcribe audio file
-   * Only Whisper supports file transcription
+   * Transcribe audio file using Sherpa-ONNX
    */
   async transcribeFile(
     audioFilePath: string,
     options?: TranscriptionOptions,
   ): Promise<TranscriptionResult> {
-    if (this.provider === 'whisper') {
-      if (!this.whisperContext) {
-        throw new Error('Whisper not initialized');
+    if (this.provider === 'sherpa-onnx') {
+      if (!this.isInitialized) {
+        throw new Error('Sherpa-ONNX not initialized');
       }
 
       // Handle Content URIs on Android - copy to local file first
       let finalAudioPath = audioFilePath;
       if (audioFilePath.startsWith('content://')) {
-        // Copy content URI to local file for Whisper
+        // Copy content URI to local file for Sherpa-ONNX
         const fileName = `audio_${Date.now()}.wav`;
         const localPath = `${RNFS.DocumentDirectoryPath}/${fileName}`;
         try {
@@ -84,7 +95,7 @@ class TranscriptionService {
           console.log('Copied content URI to local file:', localPath);
         } catch (error) {
           console.error('Error copying content URI:', error);
-          // Try to use original path anyway
+          throw new Error('Failed to copy audio file');
         }
       }
 
@@ -107,43 +118,11 @@ class TranscriptionService {
         console.warn('Could not get file info:', error);
       }
 
-      const whisperOptions = {
-        language: options?.language || 'en',
-        translate: false, // Don't translate, just transcribe
-        maxLen: 0, // 0 = no limit
-        maxContext: -1, // -1 = no limit
-        offset: 0,
-        duration: 0, // 0 = entire file
-        noContext: false, // Use context
-        singleSegment: false, // Process as multiple segments
-        printSpecial: false, // Don't print special tokens
-        printProgress: false, // Don't print progress
-        printRealtime: false, // Don't print realtime
-        printTimestamps: false, // Don't print timestamps
-        speedUp: false, // Don't speed up
-        // Add other options if needed
-      };
-
-      console.log('Transcribing audio file:', finalAudioPath);
-      console.log('Whisper options:', whisperOptions);
+      console.log('Transcribing audio file with Sherpa-ONNX:', finalAudioPath);
       
-      const { promise } = this.whisperContext.transcribe(
-        finalAudioPath,
-        whisperOptions,
-      );
-
-      const { result, segments } = await promise;
-      console.log('Whisper transcription result:', result);
-      console.log('Whisper segments:', segments);
-      
-      // Check if result contains only special tokens
-      if (result && (result.includes('[Music]') || result.includes('[SOUND]') || result.includes('[BLANK_AUDIO]') || result.trim() === '')) {
-        console.warn('Whisper returned only special tokens or empty result. This might indicate:');
-        console.warn('1. Audio format is not optimal (should be WAV, 16kHz, Mono)');
-        console.warn('2. Audio file contains no speech or only music/noise');
-        console.warn('3. Audio file is corrupted or cannot be read properly');
-        console.warn('4. Model is not loaded correctly');
-      }
+      // Transcribe using Sherpa-ONNX
+      const result = await transcribeFile(finalAudioPath);
+      console.log('Sherpa-ONNX transcription result:', result);
       
       // Clean up temporary file if we created one (content URI copy)
       if (finalAudioPath !== audioFilePath && finalAudioPath.startsWith(RNFS.DocumentDirectoryPath)) {
@@ -157,11 +136,11 @@ class TranscriptionService {
 
       return {
         text: result || '',
-        provider: 'whisper',
+        provider: 'sherpa-onnx',
       };
     } else {
       throw new Error(
-        `Provider ${this.provider} does not support file transcription. Please use Whisper.`,
+        `Provider ${this.provider} is not supported.`,
       );
     }
   }
@@ -176,7 +155,7 @@ class TranscriptionService {
     options?: TranscriptionOptions,
   ): Promise<void> {
     throw new Error(
-      'Live transcription is not yet implemented. Currently only file transcription with Whisper is supported.',
+      'Live transcription is not yet implemented. Currently only file transcription with Sherpa-ONNX is supported.',
     );
   }
 
@@ -191,7 +170,7 @@ class TranscriptionService {
    * Check if provider supports file transcription
    */
   supportsFileTranscription(provider: TranscriptionProvider): boolean {
-    return provider === 'whisper';
+    return provider === 'sherpa-onnx';
   }
 
   /**
@@ -210,12 +189,33 @@ class TranscriptionService {
   }
 
   /**
+   * Check if service is initialized
+   */
+  isServiceInitialized(): boolean {
+    return this.isInitialized;
+  }
+
+  /**
+   * Get current model path
+   */
+  getCurrentModelPath(): string | null {
+    return this.currentModelPath;
+  }
+
+  /**
    * Cleanup resources
    */
   async cleanup(): Promise<void> {
-    // Can be extended with cleanup for other providers in the future
-    // Whisper context doesn't need explicit cleanup
-    this.whisperContext = null;
+    if (this.isInitialized) {
+      try {
+        await unloadSherpaOnnx();
+        console.log('Sherpa-ONNX unloaded successfully');
+      } catch (error) {
+        console.error('Error unloading Sherpa-ONNX:', error);
+      }
+    }
+    this.isInitialized = false;
+    this.currentModelPath = null;
   }
 }
 
